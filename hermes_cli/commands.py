@@ -84,6 +84,8 @@ COMMAND_REGISTRY: list[CommandDef] = [
                args_hint="[name]"),
     CommandDef("handoff", "Hand off this session to a messaging platform (Telegram, Discord, etc.)", "Session",
                args_hint="<platform>", cli_only=True),
+    CommandDef("handoff-note", "Write a compact restart handoff for continuing heavy work in a fresh session", "Session",
+               args_hint="[title]"),
     CommandDef("branch", "Branch the current session (explore a different path)", "Session",
                aliases=("fork",), args_hint="[name]"),
     CommandDef("compress", "Compress conversation context (add 'here [N]' to keep recent N turns)", "Session",
@@ -1053,7 +1055,8 @@ _SLACK_PRIORITY_ALIASES = ("btw", "bg")
 # the telegram-parity test reads it so an entry here is a deliberate
 # "Slack-via-/hermes" decision, not a silent clamp.
 #   - credits: the billing/top-up surface; reached via /hermes credits on Slack.
-_SLACK_VIA_HERMES_ONLY = frozenset({"credits"})
+#   - handoff-note: low-frequency heavy-session hygiene; reached via /hermes handoff-note on Slack.
+_SLACK_VIA_HERMES_ONLY = frozenset({"credits", "handoff-note"})
 
 
 def _sanitize_slack_name(raw: str) -> str:

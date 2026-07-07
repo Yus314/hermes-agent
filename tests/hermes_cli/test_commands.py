@@ -117,6 +117,13 @@ class TestResolveCommand:
         assert topic.name == "topic"
         assert "topic" in GATEWAY_KNOWN_COMMANDS
 
+    def test_handoff_note_is_session_command_for_gateway_and_cli(self):
+        command = resolve_command("handoff-note")
+        assert command is not None
+        assert command.name == "handoff-note"
+        assert "handoff-note" in GATEWAY_KNOWN_COMMANDS
+        assert "/handoff-note" in COMMANDS
+
     def test_leading_slash_stripped(self):
         assert resolve_command("/help").name == "help"
         assert resolve_command("/bg").name == "background"
