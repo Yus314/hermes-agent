@@ -12,10 +12,25 @@ pkgs.buildNpmPackage (npm // {
 
   doCheck = false;
 
+  # Preserve the source lockfile before npmConfigHook cache fixups; with the
+  # current Node 22 npm in nixpkgs the hook can no-op for workspaces, leaving no
+  # node_modules for workspace-local build tools like esbuild.
+  prePatch = ''
+    cp package-lock.json package-lock.hermes-tui-source.json
+  '';
+
+  npmInstallFlags = [
+    "--workspaces"
+    "--include=dev"
+  ];
+
   buildPhase = ''
-    # esbuild bundles everything — no need for tsc or vite.
-    # Run from the workspace root where node_modules/ lives.
-    node ui-tui/scripts/build.mjs
+    # esbuild bundles everything.  Re-materialize workspace deps with a working
+    # npm before running the TUI build script.
+    cp package-lock.hermes-tui-source.json package-lock.json
+    unset NIX_NODEJS_BUILDNPMPACKAGE
+    ${pkgs.nodejs_24}/bin/npm ci --ignore-scripts --workspaces --include=dev --offline
+    ${pkgs.nodejs_24}/bin/node ui-tui/scripts/build.mjs
   '';
 
   installPhase = ''
