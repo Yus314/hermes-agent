@@ -228,6 +228,46 @@ class GatewaySlashCommandsMixin:
             return EphemeralReply(f"{header}\n\n{session_info}{_tip_line}")
         return EphemeralReply(f"{header}{_tip_line}")
 
+    async def _handle_handoff_note_command(self, event: MessageEvent) -> str:
+        """Handle /handoff-note — write a compact restart handoff for this session."""
+        from agent.restart_handoff import write_restart_handoff
+
+        entry = self.session_store.get_or_create_session(event.source)
+        session_id = entry.session_id if entry else None
+        db = getattr(self, "_session_db", None)
+        if db is None:
+            return "No session database is available; cannot write a handoff note."
+
+        try:
+            messages = db.get_messages(session_id) if session_id else []
+        except Exception as exc:
+            logger.warning("Failed to load messages for handoff note: %s", exc)
+            return f"Failed to load conversation history for handoff note: {exc}"
+
+        if not messages:
+            return "No conversation history to hand off yet."
+
+        title = (event.get_command_args() or "").strip()
+        if not title and session_id:
+            try:
+                row = db.get_session(session_id)
+                if row and row.get("title"):
+                    title = row["title"]
+            except Exception:
+                pass
+        if not title:
+            title = getattr(entry, "display_name", None) or "restart-handoff"
+
+        path = write_restart_handoff(
+            messages=messages,
+            title=title,
+            session_id=session_id,
+        )
+        return (
+            f"Restart handoff written: `{path}`\n"
+            "Start a fresh session with `/new`, then read this handoff and execute only `## Next action`."
+        )
+
     async def _handle_profile_command(self, event: MessageEvent) -> str:
         """Handle /profile — show active profile name and home directory."""
         from hermes_constants import display_hermes_home

@@ -447,6 +447,40 @@ class CLICommandsMixin:
         print(f"  Home:    {display}")
         print()
 
+    def _handle_handoff_note_command(self, cmd_original: str) -> bool:
+        """Handle ``/handoff-note [title]`` — write a compact restart handoff."""
+        from cli import _cprint
+        from agent.restart_handoff import write_restart_handoff
+
+        history = list(getattr(self, "conversation_history", None) or [])
+        if not history:
+            _cprint("  No conversation history to hand off yet.")
+            return True
+
+        parts = cmd_original.split(maxsplit=1)
+        title = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
+        if not title:
+            title = getattr(self, "_pending_title", None) or "restart-handoff"
+            try:
+                db = getattr(self, "_session_db", None)
+                session_id = getattr(self, "session_id", None)
+                if db is not None and session_id:
+                    row = db.get_session(session_id)
+                    if row and row.get("title"):
+                        title = row["title"]
+            except Exception:
+                pass
+
+        session_id = getattr(self, "session_id", None)
+        path = write_restart_handoff(
+            messages=history,
+            title=title,
+            session_id=session_id,
+        )
+        _cprint(f"  Restart handoff written: {path}")
+        _cprint("  Start a fresh session with /new, then paste/read this handoff and execute only ## Next action.")
+        return True
+
     def _handle_handoff_command(self, cmd_original: str) -> bool:
         """Handle ``/handoff <platform>`` — transfer this CLI session to a gateway platform.
 
