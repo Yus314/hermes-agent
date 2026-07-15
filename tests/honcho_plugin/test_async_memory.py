@@ -291,6 +291,89 @@ class TestAsyncWriterThread:
         mgr.shutdown()
         assert not mgr._async_thread.is_alive()
 
+    def test_save_after_shutdown_is_rejected(self):
+        mgr = _make_manager(write_frequency="async")
+        sess = _make_session()
+        mgr.shutdown()
+
+        mgr.save(sess)
+
+        assert mgr._async_queue is not None
+        assert mgr._async_queue.empty()
+
+    def test_shutdown_does_not_flush_concurrently_with_async_writer(self):
+        mgr = _make_manager(write_frequency="async")
+        sess = _make_session()
+        mgr._cache["session"] = sess
+        first_flush_started = threading.Event()
+        release_first_flush = threading.Event()
+        state_lock = threading.Lock()
+        active_flushes = 0
+        max_active_flushes = 0
+
+        def controlled_flush(session):
+            nonlocal active_flushes, max_active_flushes
+            with state_lock:
+                active_flushes += 1
+                max_active_flushes = max(max_active_flushes, active_flushes)
+                is_first = not first_flush_started.is_set()
+            if is_first:
+                first_flush_started.set()
+                release_first_flush.wait(timeout=2)
+            with state_lock:
+                active_flushes -= 1
+            return True
+
+        mgr._flush_session = controlled_flush
+        mgr.save(sess)
+        assert first_flush_started.wait(timeout=1)
+        shutdown_thread = threading.Thread(target=mgr.shutdown)
+        shutdown_thread.start()
+        time.sleep(0.05)
+        release_first_flush.set()
+        shutdown_thread.join(timeout=2)
+
+        assert not shutdown_thread.is_alive()
+        assert max_active_flushes == 1
+
+    def test_flush_session_serializes_async_and_session_end_writers(self):
+        mgr = _make_manager(write_frequency="async")
+        sess = _make_session()
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        state_lock = threading.Lock()
+        active = 0
+        max_active = 0
+
+        def controlled_flush(_session):
+            nonlocal active, max_active
+            with state_lock:
+                active += 1
+                max_active = max(max_active, active)
+                is_first = not first_entered.is_set()
+            if is_first:
+                first_entered.set()
+                release_first.wait(timeout=2)
+            with state_lock:
+                active -= 1
+            return True
+
+        with patch.object(mgr, "_flush_session_locked", side_effect=controlled_flush):
+            first = threading.Thread(target=mgr._flush_session, args=(sess,))
+            second = threading.Thread(target=mgr._flush_session, args=(sess,))
+            first.start()
+            assert first_entered.wait(timeout=1)
+            second.start()
+            time.sleep(0.05)
+            release_first.set()
+            first.join(timeout=2)
+            second.join(timeout=2)
+
+        mgr.shutdown()
+        assert not first.is_alive()
+        assert not second.is_alive()
+        assert max_active == 1
+
     def test_shutdown_ignores_current_prefetch_thread(self):
         mgr = _make_manager(write_frequency="turn")
         current = threading.current_thread()

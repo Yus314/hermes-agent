@@ -3657,7 +3657,6 @@ async def _discover_and_register_server(name: str, config: dict) -> List[str]:
         timeout=connect_timeout,
     )
     with _lock:
-        _server_connecting.discard(name)
         _server_connect_errors.pop(name, None)
         _servers[name] = server
 
@@ -3708,7 +3707,9 @@ def register_mcp_servers(
         new_servers = {
             k: v
             for k, v in servers.items()
-            if k not in _servers and _parse_boolish(v.get("enabled", True), default=True)
+            if k not in _servers
+            and k not in _server_connecting
+            and _parse_boolish(v.get("enabled", True), default=True)
         }
         _server_connecting.update(new_servers)
         for srv_name in new_servers:
@@ -3756,7 +3757,9 @@ def register_mcp_servers(
                 command = new_servers.get(name, {}).get("command")
                 message = _format_connect_error(result)
                 with _lock:
-                    _server_connecting.discard(name)
+                    # Keep ownership until this registration attempt's finally
+                    # block. Releasing it here would let a newer caller claim
+                    # the same name and then be erased by our cleanup.
                     _server_connect_errors[name] = message
                 logger.warning(
                     "Failed to connect to MCP server '%s'%s: %s",
@@ -3766,7 +3769,6 @@ def register_mcp_servers(
                 )
             else:
                 with _lock:
-                    _server_connecting.discard(name)
                     _server_connect_errors.pop(name, None)
 
     # Per-server timeouts are handled inside _discover_and_register_server.
@@ -3786,6 +3788,11 @@ def register_mcp_servers(
             cancel_event=cancel_event,
         )
     finally:
+        # Cancellation can interrupt before ``_discover_all`` processes its
+        # gather results. Never leave stale "connecting" status behind; this
+        # also lets the coordinated second shutdown pass stop an idle loop.
+        with _lock:
+            _server_connecting.difference_update(new_servers)
         if _was_interrupted:
             _set_interrupt(True)
 
@@ -4030,6 +4037,13 @@ def shutdown_mcp_servers():
     """
     with _lock:
         servers_snapshot = list(_servers.values())
+        servers_connecting = bool(_server_connecting)
+
+    # Discovery can publish a newly connected server after this snapshot. Keep
+    # its loop alive until the discovery worker clears ``_server_connecting``;
+    # the coordinated second shutdown pass will then close any late server.
+    if not servers_snapshot and servers_connecting:
+        return
 
     # Fast path: nothing to shut down.
     if not servers_snapshot:
@@ -4047,7 +4061,9 @@ def shutdown_mcp_servers():
                     "Error closing MCP server '%s': %s", server.name, result,
                 )
         with _lock:
-            _servers.clear()
+            for name, server in list(_servers.items()):
+                if any(server is snapshot_server for snapshot_server in servers_snapshot):
+                    _servers.pop(name, None)
 
     with _lock:
         loop = _mcp_loop
@@ -4064,7 +4080,10 @@ def shutdown_mcp_servers():
             except BaseException as exc:
                 logger.debug("Error during MCP shutdown: %s", exc)
 
-    _stop_mcp_loop()
+    with _lock:
+        residual_discovery_work = bool(_servers or _server_connecting)
+    if not residual_discovery_work:
+        _stop_mcp_loop()
 
 
 def _kill_orphaned_mcp_children(include_active: bool = False) -> None:
