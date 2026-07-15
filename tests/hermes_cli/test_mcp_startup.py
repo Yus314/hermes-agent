@@ -18,9 +18,11 @@ from hermes_cli import mcp_startup
 @pytest.fixture(autouse=True)
 def _reset_mcp_startup_state():
     saved_started = mcp_startup._mcp_discovery_started
+    saved_shutdown = mcp_startup._mcp_discovery_shutdown
     saved_thread = mcp_startup._mcp_discovery_thread
     try:
         mcp_startup._mcp_discovery_started = False
+        mcp_startup._mcp_discovery_shutdown = False
         mcp_startup._mcp_discovery_thread = None
         yield
     finally:
@@ -28,7 +30,37 @@ def _reset_mcp_startup_state():
         if thread is not None and thread.is_alive():
             thread.join(timeout=1.0)
         mcp_startup._mcp_discovery_started = saved_started
+        mcp_startup._mcp_discovery_shutdown = saved_shutdown
         mcp_startup._mcp_discovery_thread = saved_thread
+
+
+def test_shutdown_background_mcp_discovery_joins_and_prevents_restart(monkeypatch):
+    started = threading.Event()
+    release = threading.Event()
+    calls = 0
+
+    def _blocking_discover():
+        nonlocal calls
+        calls += 1
+        started.set()
+        release.wait(timeout=1)
+
+    monkeypatch.setattr(mcp_startup, "_has_configured_mcp_servers", lambda: True)
+    monkeypatch.setitem(
+        sys.modules,
+        "tools.mcp_tool",
+        types.SimpleNamespace(discover_mcp_tools=_blocking_discover),
+    )
+
+    mcp_startup.start_background_mcp_discovery(logger=cli_mod.logger, thread_name="test-mcp-discovery")
+    assert started.wait(timeout=1)
+    threading.Timer(0.1, release.set).start()
+
+    mcp_startup.shutdown_background_mcp_discovery()
+
+    assert mcp_startup._mcp_discovery_thread is None
+    mcp_startup.start_background_mcp_discovery(logger=cli_mod.logger, thread_name="test-mcp-restart")
+    assert calls == 1
 
 
 def _agent_args(**overrides) -> Namespace:

@@ -391,9 +391,12 @@ class CLIAgentSetupMixin:
                 notice_callback=self._on_notice,
                 notice_clear_callback=self._on_notice_clear,
             )
-            # Store reference for atexit memory provider shutdown
-            global _active_agent_ref
-            _active_agent_ref = self.agent
+            # Store reference in the owning CLI module for process cleanup.
+            # A ``global`` here would update this mixin module rather than
+            # ``cli._active_agent_ref`` and silently leave cleanup unbound.
+            from cli import _set_active_agent_ref
+
+            _set_active_agent_ref(self.agent)
             # Route agent status output through prompt_toolkit so ANSI escape
             # sequences aren't garbled by patch_stdout's StdoutProxy (#2262).
             self.agent._print_fn = _cprint

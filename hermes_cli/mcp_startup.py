@@ -7,6 +7,7 @@ from typing import Optional
 
 _mcp_discovery_lock = threading.Lock()
 _mcp_discovery_started = False
+_mcp_discovery_shutdown = False
 _mcp_discovery_thread: Optional[threading.Thread] = None
 
 
@@ -28,7 +29,7 @@ def start_background_mcp_discovery(*, logger, thread_name: str) -> None:
     global _mcp_discovery_started, _mcp_discovery_thread
 
     with _mcp_discovery_lock:
-        if _mcp_discovery_started:
+        if _mcp_discovery_shutdown or _mcp_discovery_started:
             return
         _mcp_discovery_started = True
         if not _has_configured_mcp_servers():
@@ -57,3 +58,19 @@ def wait_for_mcp_discovery(timeout: float = 0.75) -> None:
     if thread is None or not thread.is_alive():
         return
     thread.join(timeout=timeout)
+
+
+def shutdown_background_mcp_discovery() -> None:
+    """Prevent new discovery and join the current worker before MCP teardown."""
+    global _mcp_discovery_shutdown, _mcp_discovery_thread
+
+    with _mcp_discovery_lock:
+        _mcp_discovery_shutdown = True
+        thread = _mcp_discovery_thread
+
+    if thread is not None and thread is not threading.current_thread():
+        thread.join()
+
+    with _mcp_discovery_lock:
+        if _mcp_discovery_thread is thread:
+            _mcp_discovery_thread = None
