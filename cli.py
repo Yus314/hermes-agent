@@ -900,6 +900,14 @@ _cleanup_done = False
 _single_query_finalize_attempted_session_ids: set[str | None] = set()
 # Weak reference to the active AIAgent for memory provider shutdown at exit
 _active_agent_ref = None
+
+
+def _set_active_agent_ref(agent) -> None:
+    """Bind the agent owned by the CLI module to process cleanup."""
+    global _active_agent_ref
+    _active_agent_ref = agent
+
+
 _deferred_agent_startup_done = False
 # Set True once the TUI's prompt_toolkit app starts (which enables focus
 # reporting + mouse tracking). Gates the on-exit terminal reset so non-TUI
@@ -982,7 +990,12 @@ def _run_cleanup(*, notify_session_finalize: bool = True):
     except Exception:
         pass
     try:
+        from hermes_cli.mcp_startup import shutdown_background_mcp_discovery
         from tools.mcp_tool import shutdown_mcp_servers
+
+        # Discovery can still be creating the process-global MCP event loop.
+        # Join it first so it cannot restart the loop after teardown.
+        shutdown_background_mcp_discovery()
         shutdown_mcp_servers()
     except BaseException:
         pass
@@ -3191,6 +3204,11 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
     Provides a REPL interface with rich formatting, command history,
     and tool execution capabilities.
     """
+
+    @staticmethod
+    def _register_active_agent_for_cleanup(agent) -> None:
+        """Publish the active agent to this module's process cleanup path."""
+        _set_active_agent_ref(agent)
     
     def __init__(
         self,

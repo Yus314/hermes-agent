@@ -9,6 +9,16 @@ import cli
 def reset_single_query_finalize_state(monkeypatch):
     monkeypatch.setattr(cli, "_single_query_finalize_attempted_session_ids", set())
     monkeypatch.setattr(cli, "_cleanup_done", False)
+    monkeypatch.setattr(cli, "_active_agent_ref", None)
+
+
+def test_cli_registers_agent_for_process_cleanup(monkeypatch):
+    agent = SimpleNamespace(session_id="registered-agent")
+    cli_instance = object.__new__(cli.HermesCLI)
+
+    cli_instance._register_active_agent_for_cleanup(agent)
+
+    assert cli._active_agent_ref is agent
 
 
 def test_finalize_single_query_runs_cleanup_without_reemitting_finalize_before_release(monkeypatch):
