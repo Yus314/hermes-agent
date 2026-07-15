@@ -621,6 +621,50 @@ class TestToolHandler:
 
 
 class TestRunOnMCPLoopInterrupts:
+    def test_shutdown_event_cancels_waiting_mcp_call(self):
+        import tools.mcp_tool as mcp_mod
+
+        loop = asyncio.new_event_loop()
+        thread = threading.Thread(target=loop.run_forever, daemon=True)
+        thread.start()
+        shutdown_event = threading.Event()
+        cancelled = threading.Event()
+
+        async def _slow_call():
+            try:
+                await asyncio.sleep(5)
+                return "done"
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        old_loop = mcp_mod._mcp_loop
+        old_thread = mcp_mod._mcp_thread
+        mcp_mod._mcp_loop = loop
+        mcp_mod._mcp_thread = thread
+        trigger = threading.Timer(0.2, shutdown_event.set)
+        trigger.start()
+
+        try:
+            with pytest.raises(InterruptedError, match="shutdown"):
+                mcp_mod._run_on_mcp_loop(
+                    _slow_call(),
+                    timeout=5,
+                    cancel_event=shutdown_event,
+                )
+
+            deadline = time.time() + 2
+            while time.time() < deadline and not cancelled.is_set():
+                time.sleep(0.05)
+            assert cancelled.is_set()
+        finally:
+            trigger.cancel()
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=2)
+            loop.close()
+            mcp_mod._mcp_loop = old_loop
+            mcp_mod._mcp_thread = old_thread
+
     def test_interrupt_cancels_waiting_mcp_call(self):
         import tools.mcp_tool as mcp_mod
         from tools.interrupt import set_interrupt
@@ -3885,6 +3929,32 @@ class TestRegisterMcpServers:
             assert result == []
         finally:
             _servers.pop("srv", None)
+
+    def test_cancel_after_loop_creation_tears_down_without_discovery(self):
+        from tools.mcp_tool import register_mcp_servers, _server_connecting
+
+        cancel_event = threading.Event()
+
+        def create_loop_then_cancel():
+            cancel_event.set()
+
+        try:
+            with patch("tools.mcp_tool._MCP_AVAILABLE", True), \
+                 patch("tools.mcp_tool._ensure_mcp_loop", side_effect=create_loop_then_cancel), \
+                 patch("tools.mcp_tool.shutdown_mcp_servers") as shutdown, \
+                 patch("tools.mcp_tool._run_on_mcp_loop") as run_on_loop, \
+                 patch("tools.mcp_tool._existing_tool_names", return_value=[]):
+                result = register_mcp_servers(
+                    {"srv": {"command": "test"}},
+                    cancel_event=cancel_event,
+                )
+
+            assert result == []
+            shutdown.assert_called_once_with()
+            run_on_loop.assert_not_called()
+            assert "srv" not in _server_connecting
+        finally:
+            _server_connecting.discard("srv")
 
     def test_connects_new_servers(self):
         from tools.mcp_tool import register_mcp_servers, _servers, _ensure_mcp_loop

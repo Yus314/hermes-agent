@@ -291,6 +291,17 @@ class TestAsyncWriterThread:
         mgr.shutdown()
         assert not mgr._async_thread.is_alive()
 
+    def test_shutdown_ignores_current_prefetch_thread(self):
+        mgr = _make_manager(write_frequency="turn")
+        current = threading.current_thread()
+        with mgr._context_prefetch_threads_lock:
+            mgr._context_prefetch_threads.add(current)
+
+        mgr._join_context_prefetch_threads()
+
+        with mgr._context_prefetch_threads_lock:
+            assert current not in mgr._context_prefetch_threads
+
     def test_shutdown_joins_context_prefetch_threads(self):
         mgr = _make_manager(write_frequency="turn")
         started = threading.Event()

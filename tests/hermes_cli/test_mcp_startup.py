@@ -19,10 +19,12 @@ from hermes_cli import mcp_startup
 def _reset_mcp_startup_state():
     saved_started = mcp_startup._mcp_discovery_started
     saved_shutdown = mcp_startup._mcp_discovery_shutdown
+    saved_shutdown_event = mcp_startup._mcp_discovery_shutdown_event.is_set()
     saved_thread = mcp_startup._mcp_discovery_thread
     try:
         mcp_startup._mcp_discovery_started = False
         mcp_startup._mcp_discovery_shutdown = False
+        mcp_startup._mcp_discovery_shutdown_event.clear()
         mcp_startup._mcp_discovery_thread = None
         yield
     finally:
@@ -31,7 +33,48 @@ def _reset_mcp_startup_state():
             thread.join(timeout=1.0)
         mcp_startup._mcp_discovery_started = saved_started
         mcp_startup._mcp_discovery_shutdown = saved_shutdown
+        if saved_shutdown_event:
+            mcp_startup._mcp_discovery_shutdown_event.set()
+        else:
+            mcp_startup._mcp_discovery_shutdown_event.clear()
         mcp_startup._mcp_discovery_thread = saved_thread
+
+
+def test_shutdown_background_mcp_discovery_cancels_before_joining(monkeypatch):
+    started = threading.Event()
+    release = threading.Event()
+
+    def _blocking_discover(**_kwargs):
+        started.set()
+        release.wait(timeout=1)
+
+    monkeypatch.setattr(mcp_startup, "_has_configured_mcp_servers", lambda: True)
+    monkeypatch.setitem(
+        sys.modules,
+        "tools.mcp_tool",
+        types.SimpleNamespace(discover_mcp_tools=_blocking_discover),
+    )
+
+    mcp_startup.start_background_mcp_discovery(
+        logger=cli_mod.logger,
+        thread_name="test-mcp-cancel-before-join",
+    )
+    assert started.wait(timeout=1)
+    cancel_calls = []
+
+    def cancel_discovery():
+        cancel_calls.append("cancel")
+        release.set()
+
+    try:
+        mcp_startup.shutdown_background_mcp_discovery(
+            cancel_discovery=cancel_discovery
+        )
+    finally:
+        release.set()
+
+    assert cancel_calls == ["cancel", "cancel"]
+    assert mcp_startup._mcp_discovery_thread is None
 
 
 def test_shutdown_background_mcp_discovery_joins_and_prevents_restart(monkeypatch):
@@ -39,7 +82,7 @@ def test_shutdown_background_mcp_discovery_joins_and_prevents_restart(monkeypatc
     release = threading.Event()
     calls = 0
 
-    def _blocking_discover():
+    def _blocking_discover(**_kwargs):
         nonlocal calls
         calls += 1
         started.set()
@@ -80,7 +123,7 @@ def test_prepare_agent_startup_backgrounds_blocking_mcp_for_chat(monkeypatch):
     stop = threading.Event()
     calls = {"mcp": 0}
 
-    def _blocking_discover():
+    def _blocking_discover(**_kwargs):
         calls["mcp"] += 1
         stop.wait()
 
@@ -142,7 +185,7 @@ def test_prepare_agent_startup_skips_mcp_bootstrap_for_tui_chat(monkeypatch):
         sys.modules,
         "tools.mcp_tool",
         types.SimpleNamespace(
-            discover_mcp_tools=lambda: calls.__setitem__("mcp", calls["mcp"] + 1)
+            discover_mcp_tools=lambda **_kwargs: calls.__setitem__("mcp", calls["mcp"] + 1)
         ),
     )
 

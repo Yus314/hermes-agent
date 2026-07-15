@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from typing import Optional
 
 _mcp_discovery_lock = threading.Lock()
 _mcp_discovery_started = False
 _mcp_discovery_shutdown = False
+_mcp_discovery_shutdown_event = threading.Event()
 _mcp_discovery_thread: Optional[threading.Thread] = None
 
 
@@ -39,7 +41,7 @@ def start_background_mcp_discovery(*, logger, thread_name: str) -> None:
             try:
                 from tools.mcp_tool import discover_mcp_tools
 
-                discover_mcp_tools()
+                discover_mcp_tools(cancel_event=_mcp_discovery_shutdown_event)
             except Exception:
                 logger.debug("Background MCP tool discovery failed", exc_info=True)
 
@@ -60,16 +62,35 @@ def wait_for_mcp_discovery(timeout: float = 0.75) -> None:
     thread.join(timeout=timeout)
 
 
-def shutdown_background_mcp_discovery() -> None:
-    """Prevent new discovery and join the current worker before MCP teardown."""
+def shutdown_background_mcp_discovery(
+    *, cancel_discovery: Optional[Callable[[], None]] = None
+) -> None:
+    """Prevent new discovery, cancel its backend, then join the worker."""
     global _mcp_discovery_shutdown, _mcp_discovery_thread
 
     with _mcp_discovery_lock:
         _mcp_discovery_shutdown = True
+        _mcp_discovery_shutdown_event.set()
         thread = _mcp_discovery_thread
+
+    def _cancel() -> None:
+        if cancel_discovery is None:
+            return
+        try:
+            cancel_discovery()
+        except BaseException:
+            pass
+
+    # Discovery may be blocked on the process-global MCP event loop. Tear that
+    # backend down before joining so shutdown itself can unblock the worker.
+    _cancel()
 
     if thread is not None and thread is not threading.current_thread():
         thread.join()
+
+    # The worker may have created its backend after the first cancellation but
+    # before observing shutdown. A second idempotent teardown closes that race.
+    _cancel()
 
     with _mcp_discovery_lock:
         if _mcp_discovery_thread is thread:

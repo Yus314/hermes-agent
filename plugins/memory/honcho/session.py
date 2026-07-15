@@ -552,22 +552,27 @@ class HonchoSessionManager:
             self._shutdown_event.set()
 
             if self._async_queue is not None and self._async_thread is not None:
-                if self._async_thread.is_alive():
+                if (
+                    self._async_thread.is_alive()
+                    and self._async_thread is not threading.current_thread()
+                ):
                     self.flush_all()
                     self._async_queue.put(_ASYNC_SHUTDOWN)
                     self._async_thread.join()
 
-            # No new context-prefetch threads can start after the shutdown
-            # event is set. Loop because a thread may remove itself while the
-            # snapshot is being joined.
-            while True:
-                with self._context_prefetch_threads_lock:
-                    threads = list(self._context_prefetch_threads)
-                if not threads:
-                    break
-                for thread in threads:
-                    if thread is not threading.current_thread():
-                        thread.join()
+            self._join_context_prefetch_threads()
+
+    def _join_context_prefetch_threads(self) -> None:
+        """Join tracked prefetch workers without trying to join the caller."""
+        current = threading.current_thread()
+        while True:
+            with self._context_prefetch_threads_lock:
+                self._context_prefetch_threads.discard(current)
+                threads = list(self._context_prefetch_threads)
+            if not threads:
+                break
+            for thread in threads:
+                thread.join()
 
     def delete(self, key: str) -> bool:
         """Delete a session from local cache."""
