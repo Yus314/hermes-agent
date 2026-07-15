@@ -377,6 +377,12 @@ def _run_agent_chat(agent, prompt: str) -> str:
 
 def _shutdown_oneshot_agent(agent) -> None:
     """Mirror normal CLI cleanup for the ``-z`` path that bypasses ``cli.py``."""
+    if getattr(agent, "_oneshot_cleanup_done", False):
+        return
+    # Set before invoking callbacks so re-entrant cleanup cannot finalize the
+    # memory session twice.
+    agent._oneshot_cleanup_done = True
+
     try:
         from hermes_cli.mcp_startup import shutdown_background_mcp_discovery
         from tools.mcp_tool import shutdown_mcp_servers
@@ -398,6 +404,11 @@ def _shutdown_oneshot_agent(agent) -> None:
             agent.shutdown_memory_provider(messages)
         else:
             agent.shutdown_memory_provider()
+    except BaseException:
+        pass
+
+    try:
+        agent.close()
     except BaseException:
         pass
 

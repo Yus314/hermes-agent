@@ -102,6 +102,7 @@ class HonchoSessionManager:
         self._runtime_user_peer_name_alt = runtime_user_peer_name_alt
         self._cache: dict[str, HonchoSession] = {}
         self._cache_lock = threading.RLock()
+        self._flush_lock = threading.RLock()
         self._peers_cache: dict[str, Any] = {}
         self._sessions_cache: dict[str, Any] = {}
 
@@ -421,7 +422,12 @@ class HonchoSessionManager:
         return session
 
     def _flush_session(self, session: HonchoSession) -> bool:
-        """Internal: write unsynced messages to Honcho synchronously."""
+        """Write one session while excluding concurrent writer/session-end flushes."""
+        with self._flush_lock:
+            return self._flush_session_locked(session)
+
+    def _flush_session_locked(self, session: HonchoSession) -> bool:
+        """Internal implementation; caller must hold ``_flush_lock``."""
         if not session.messages:
             return True
 
@@ -507,13 +513,24 @@ class HonchoSessionManager:
           "session" — defer until flush_session() is called explicitly
           N (int)   — flush every N turns
         """
-        self._turn_counter += 1
         wf = self._write_frequency
 
         if wf == "async":
-            if self._async_queue is not None:
-                self._async_queue.put(session)
-        elif wf == "turn":
+            # Serialize enqueue with shutdown's sentinel insertion. A producer
+            # that arrives after shutdown begins must not place work behind the
+            # sentinel, where it would be silently abandoned.
+            with self._shutdown_lock:
+                if self._shutdown_event.is_set():
+                    return
+                self._turn_counter += 1
+                if self._async_queue is not None:
+                    self._async_queue.put(session)
+            return
+
+        if self._shutdown_event.is_set():
+            return
+        self._turn_counter += 1
+        if wf == "turn":
             self._flush_session(session)
         elif wf == "session":
             # Accumulate; caller must call flush_all() at session end
@@ -556,9 +573,13 @@ class HonchoSessionManager:
                     self._async_thread.is_alive()
                     and self._async_thread is not threading.current_thread()
                 ):
-                    self.flush_all()
+                    # The FIFO sentinel lets the writer finish every queued
+                    # item before it exits. Join before the synchronous sweep
+                    # so shutdown never flushes a session concurrently with
+                    # the writer.
                     self._async_queue.put(_ASYNC_SHUTDOWN)
                     self._async_thread.join()
+                    self.flush_all()
 
             self._join_context_prefetch_threads()
 

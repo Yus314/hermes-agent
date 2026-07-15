@@ -1275,6 +1275,29 @@ class TestShutdown:
         _servers.clear()
         shutdown_mcp_servers()  # Should not raise
 
+    def test_connecting_server_keeps_loop_alive_for_second_shutdown(self):
+        """The first shutdown pass must not destroy a loop discovery still owns."""
+        import tools.mcp_tool as mcp_mod
+
+        connected = MagicMock()
+        connected.name = "ready"
+        connected.shutdown = AsyncMock()
+        with mcp_mod._lock:
+            mcp_mod._servers.clear()
+            mcp_mod._servers["ready"] = connected
+            mcp_mod._server_connecting.add("late")
+        mcp_mod._ensure_mcp_loop()
+        try:
+            with patch("tools.mcp_tool._stop_mcp_loop") as stop_loop:
+                mcp_mod.shutdown_mcp_servers()
+            stop_loop.assert_not_called()
+            connected.shutdown.assert_awaited_once()
+        finally:
+            with mcp_mod._lock:
+                mcp_mod._servers.clear()
+                mcp_mod._server_connecting.discard("late")
+            mcp_mod._stop_mcp_loop()
+
     def test_shutdown_clears_servers(self):
         """shutdown_mcp_servers calls shutdown() on each server and clears dict."""
         import tools.mcp_tool as mcp_mod
@@ -3919,6 +3942,20 @@ class TestRegisterMcpServers:
         finally:
             _servers.pop("existing", None)
 
+    def test_skips_already_connecting_servers(self):
+        from tools.mcp_tool import register_mcp_servers, _server_connecting
+
+        _server_connecting.add("existing")
+        try:
+            with patch("tools.mcp_tool._MCP_AVAILABLE", True), \
+                 patch("tools.mcp_tool._run_on_mcp_loop") as run_on_loop, \
+                 patch("tools.mcp_tool._existing_tool_names", return_value=[]):
+                result = register_mcp_servers({"existing": {"command": "test"}})
+            assert result == []
+            run_on_loop.assert_not_called()
+        finally:
+            _server_connecting.discard("existing")
+
     def test_skips_disabled_servers(self):
         from tools.mcp_tool import register_mcp_servers, _servers
 
@@ -3955,6 +3992,55 @@ class TestRegisterMcpServers:
             assert "srv" not in _server_connecting
         finally:
             _server_connecting.discard("srv")
+
+    def test_interrupted_discovery_clears_connecting_state(self):
+        from tools.mcp_tool import register_mcp_servers, _server_connecting
+
+        try:
+            with patch("tools.mcp_tool._MCP_AVAILABLE", True), \
+                 patch("tools.mcp_tool._ensure_mcp_loop"), \
+                 patch("tools.mcp_tool._run_on_mcp_loop", side_effect=InterruptedError("shutdown")):
+                with pytest.raises(InterruptedError, match="shutdown"):
+                    register_mcp_servers(
+                        {"srv": {"command": "test"}},
+                        cancel_event=threading.Event(),
+                    )
+            assert "srv" not in _server_connecting
+        finally:
+            _server_connecting.discard("srv")
+
+    def test_failed_attempt_keeps_ownership_until_finally(self):
+        import tools.mcp_tool as mcp_mod
+
+        attempts = 0
+        nested_results = []
+
+        async def fail_register(_name, _config):
+            nonlocal attempts
+            attempts += 1
+            raise RuntimeError("boom")
+
+        def try_nested_registration(*_args, **_kwargs):
+            nested_results.append(
+                mcp_mod.register_mcp_servers({"srv": {"command": "test"}})
+            )
+
+        try:
+            with patch("tools.mcp_tool._MCP_AVAILABLE", True), \
+                 patch("tools.mcp_tool._discover_and_register_server", side_effect=fail_register), \
+                 patch("tools.mcp_tool._existing_tool_names", return_value=[]), \
+                 patch.object(mcp_mod.logger, "warning", side_effect=try_nested_registration):
+                mcp_mod._ensure_mcp_loop()
+                result = mcp_mod.register_mcp_servers({"srv": {"command": "test"}})
+
+            assert result == []
+            assert nested_results == [[]]
+            assert attempts == 1
+            assert "srv" not in mcp_mod._server_connecting
+        finally:
+            mcp_mod._server_connecting.discard("srv")
+            mcp_mod._server_connect_errors.pop("srv", None)
+            mcp_mod._stop_mcp_loop()
 
     def test_connects_new_servers(self):
         from tools.mcp_tool import register_mcp_servers, _servers, _ensure_mcp_loop
