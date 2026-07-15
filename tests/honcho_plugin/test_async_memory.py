@@ -10,6 +10,7 @@ Covers:
 """
 
 import json
+import threading
 import time
 from unittest.mock import MagicMock, patch
 
@@ -289,6 +290,26 @@ class TestAsyncWriterThread:
         assert mgr._async_thread.is_alive()
         mgr.shutdown()
         assert not mgr._async_thread.is_alive()
+
+    def test_shutdown_joins_context_prefetch_threads(self):
+        mgr = _make_manager(write_frequency="turn")
+        started = threading.Event()
+
+        def slow_prefetch(*_args, **_kwargs):
+            started.set()
+            time.sleep(0.2)
+            return {}
+
+        mgr.get_prefetch_context = slow_prefetch
+        mgr.prefetch_context("cli:test")
+        assert started.wait(timeout=1)
+        thread = next(
+            t for t in threading.enumerate() if t.name == "honcho-context-prefetch"
+        )
+
+        mgr.shutdown()
+
+        assert not thread.is_alive()
 
     def test_async_writer_calls_flush(self):
         mgr = _make_manager(write_frequency="async")
