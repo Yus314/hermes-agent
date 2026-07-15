@@ -3782,11 +3782,14 @@ def register_mcp_servers(
     if _was_interrupted:
         _set_interrupt(False)
     try:
-        _run_on_mcp_loop(
-            _discover_all,
-            timeout=120,
-            cancel_event=cancel_event,
-        )
+        if cancel_event is None:
+            _run_on_mcp_loop(_discover_all, timeout=120)
+        else:
+            _run_on_mcp_loop(
+                _discover_all,
+                timeout=120,
+                cancel_event=cancel_event,
+            )
     finally:
         # Cancellation can interrupt before ``_discover_all`` processes its
         # gather results. Never leave stale "connecting" status behind; this
