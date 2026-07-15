@@ -116,6 +116,10 @@ class HonchoSessionManager:
         # one source of truth; see __init__.py _do_session_init for the prewarm.
         self._context_cache: dict[str, dict] = {}
         self._prefetch_cache_lock = threading.Lock()
+        self._context_prefetch_threads: set[threading.Thread] = set()
+        self._context_prefetch_threads_lock = threading.Lock()
+        self._shutdown_event = threading.Event()
+        self._shutdown_lock = threading.Lock()
         self._dialectic_reasoning_level: str = (
             config.dialectic_reasoning_level if config else "low"
         )
@@ -543,11 +547,27 @@ class HonchoSessionManager:
                     break
 
     def shutdown(self) -> None:
-        """Gracefully shut down the async writer thread."""
-        if self._async_queue is not None and self._async_thread is not None:
-            self.flush_all()
-            self._async_queue.put(_ASYNC_SHUTDOWN)
-            self._async_thread.join(timeout=10)
+        """Gracefully stop and join every thread owned by this manager."""
+        with self._shutdown_lock:
+            self._shutdown_event.set()
+
+            if self._async_queue is not None and self._async_thread is not None:
+                if self._async_thread.is_alive():
+                    self.flush_all()
+                    self._async_queue.put(_ASYNC_SHUTDOWN)
+                    self._async_thread.join()
+
+            # No new context-prefetch threads can start after the shutdown
+            # event is set. Loop because a thread may remove itself while the
+            # snapshot is being joined.
+            while True:
+                with self._context_prefetch_threads_lock:
+                    threads = list(self._context_prefetch_threads)
+                if not threads:
+                    break
+                for thread in threads:
+                    if thread is not threading.current_thread():
+                        thread.join()
 
     def delete(self, key: str) -> bool:
         """Delete a session from local cache."""
@@ -668,12 +688,24 @@ class HonchoSessionManager:
         a synchronous HTTP round-trip blocking every response.
         """
         def _run():
-            result = self.get_prefetch_context(session_key, user_message)
-            if result:
-                self.set_context_result(session_key, result)
+            try:
+                result = self.get_prefetch_context(session_key, user_message)
+                if result and not self._shutdown_event.is_set():
+                    self.set_context_result(session_key, result)
+            finally:
+                with self._context_prefetch_threads_lock:
+                    self._context_prefetch_threads.discard(threading.current_thread())
 
-        t = threading.Thread(target=_run, name="honcho-context-prefetch", daemon=True)
-        t.start()
+        with self._context_prefetch_threads_lock:
+            if self._shutdown_event.is_set():
+                return
+            thread = threading.Thread(
+                target=_run,
+                name="honcho-context-prefetch",
+                daemon=True,
+            )
+            self._context_prefetch_threads.add(thread)
+            thread.start()
 
     def set_context_result(self, session_key: str, result: dict[str, str]) -> None:
         """Store a prefetched context result in a thread-safe way."""

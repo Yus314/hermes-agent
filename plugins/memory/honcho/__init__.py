@@ -20,7 +20,7 @@ import logging
 import re
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from agent.memory_manager import sanitize_context
 from agent.memory_provider import MemoryProvider
@@ -232,6 +232,14 @@ class HonchoMemoryProvider(MemoryProvider):
         self._init_lock = threading.Lock()
         self._init_error = ""
 
+        # Every background thread is owned by the provider and drained before
+        # interpreter shutdown. Leaving daemon HTTP threads alive can abort
+        # CPython while they reacquire the GIL during finalization.
+        self._background_threads: set[threading.Thread] = set()
+        self._background_threads_lock = threading.Lock()
+        self._shutdown_lock = threading.Lock()
+        self._shutdown_started = False
+
         # Port #4053: cron guard — when True, plugin is fully inactive
         self._cron_skipped = False
 
@@ -276,6 +284,33 @@ class HonchoMemoryProvider(MemoryProvider):
         import types
         from plugins.memory.honcho.cli import cmd_setup
         cmd_setup(types.SimpleNamespace())
+
+    def _start_background_thread(
+        self,
+        *,
+        target: Callable[[], None],
+        name: str,
+    ) -> Optional[threading.Thread]:
+        """Start a provider-owned thread unless shutdown has begun."""
+        with self._background_threads_lock:
+            if self._shutdown_started:
+                return None
+
+            def _run_tracked() -> None:
+                try:
+                    target()
+                finally:
+                    with self._background_threads_lock:
+                        self._background_threads.discard(threading.current_thread())
+
+            thread = threading.Thread(
+                target=_run_tracked,
+                daemon=True,
+                name=name,
+            )
+            self._background_threads.add(thread)
+            thread.start()
+            return thread
 
     def initialize(self, session_id: str, **kwargs) -> None:
         """Initialize Honcho session manager.
@@ -377,13 +412,13 @@ class HonchoMemoryProvider(MemoryProvider):
         assembly. ``wait_timeout`` lets fast/mock initializations finish before
         returning while still failing open for slow backends.
         """
-        if self._cron_skipped or self._session_initialized:
+        if self._shutdown_started or self._cron_skipped or self._session_initialized:
             return
         if not self._config or self._lazy_init_kwargs is None:
             return
 
         with self._init_lock:
-            if self._cron_skipped or self._session_initialized:
+            if self._shutdown_started or self._cron_skipped or self._session_initialized:
                 return
             if self._init_thread and self._init_thread.is_alive():
                 return
@@ -405,13 +440,11 @@ class HonchoMemoryProvider(MemoryProvider):
                     self._manager = None
                     logger.warning("Honcho background session init failed: %s", e)
 
-            self._init_thread = threading.Thread(
+            self._init_thread = self._start_background_thread(
                 target=_run,
-                daemon=True,
                 name="honcho-session-init",
             )
-            self._init_thread.start()
-            if wait_timeout > 0:
+            if wait_timeout > 0 and self._init_thread is not None:
                 self._init_thread.join(timeout=wait_timeout)
 
     def _do_session_init(self, cfg, session_id: str, **kwargs) -> None:
@@ -492,10 +525,10 @@ class HonchoMemoryProvider(MemoryProvider):
                     self._dialectic_empty_streak += 1
 
             self._prefetch_thread_started_at = time.monotonic()
-            prewarm_thread = threading.Thread(
-                target=_prewarm_dialectic, daemon=True, name="honcho-prewarm-dialectic"
+            prewarm_thread = self._start_background_thread(
+                target=_prewarm_dialectic,
+                name="honcho-prewarm-dialectic",
             )
-            prewarm_thread.start()
             self._prefetch_thread = prewarm_thread
             logger.debug("Honcho pre-warm started for session: %s", self._session_key)
 
@@ -718,13 +751,14 @@ class HonchoMemoryProvider(MemoryProvider):
                     self._dialectic_empty_streak += 1
 
             self._prefetch_thread_started_at = time.monotonic()
-            first_turn_thread = threading.Thread(
-                target=_run_first_turn, daemon=True, name="honcho-prefetch-first"
+            first_turn_thread = self._start_background_thread(
+                target=_run_first_turn,
+                name="honcho-prefetch-first",
             )
-            first_turn_thread.start()
             self._prefetch_thread = first_turn_thread
-            self._prefetch_thread.join(timeout=_first_turn_timeout)
-            if self._prefetch_thread.is_alive():
+            if self._prefetch_thread is not None:
+                self._prefetch_thread.join(timeout=_first_turn_timeout)
+            if self._prefetch_thread and self._prefetch_thread.is_alive():
                 logger.debug(
                     "Honcho first-turn dialectic still running after %.1fs — "
                     "will surface on next turn",
@@ -848,10 +882,10 @@ class HonchoMemoryProvider(MemoryProvider):
                 self._dialectic_empty_streak += 1
 
         self._prefetch_thread_started_at = time.monotonic()
-        prefetch_thread = threading.Thread(
-            target=_run, daemon=True, name="honcho-prefetch"
+        prefetch_thread = self._start_background_thread(
+            target=_run,
+            name="honcho-prefetch",
         )
-        prefetch_thread.start()
         self._prefetch_thread = prefetch_thread
 
     # ----- Dialectic depth: multi-pass .chat() with cold/warm prompts -----
@@ -1229,10 +1263,10 @@ class HonchoMemoryProvider(MemoryProvider):
 
         if self._sync_thread and self._sync_thread.is_alive():
             self._sync_thread.join(timeout=5.0)
-        self._sync_thread = threading.Thread(
-            target=_sync, daemon=True, name="honcho-sync"
+        self._sync_thread = self._start_background_thread(
+            target=_sync,
+            name="honcho-sync",
         )
-        self._sync_thread.start()
 
     def on_memory_write(
         self,
@@ -1264,8 +1298,10 @@ class HonchoMemoryProvider(MemoryProvider):
             except Exception as e:
                 logger.debug("Honcho memory mirror failed: %s", e)
 
-        t = threading.Thread(target=_write, daemon=True, name="honcho-memwrite")
-        t.start()
+        self._start_background_thread(
+            target=_write,
+            name="honcho-memwrite",
+        )
 
     def on_session_end(self, messages: List[Dict[str, Any]]) -> None:
         """Flush all pending messages to Honcho on session end."""
@@ -1399,15 +1435,32 @@ class HonchoMemoryProvider(MemoryProvider):
             return tool_error(f"Honcho {tool_name} failed: {e}")
 
     def shutdown(self) -> None:
-        for t in (self._prefetch_thread, self._sync_thread):
-            if t and t.is_alive():
-                t.join(timeout=5.0)
-        # Flush any remaining messages
-        if self._manager and not (self._init_thread and self._init_thread.is_alive() and not self._session_initialized):
-            try:
-                self._manager.flush_all()
-            except Exception:
-                pass
+        """Drain all Honcho-owned work before Python interpreter finalization."""
+        with self._shutdown_lock:
+            with self._background_threads_lock:
+                self._shutdown_started = True
+
+            # Join tracked threads and legacy field references. The Honcho SDK's
+            # HTTP timeout bounds these waits; returning while a socket thread is
+            # alive can make CPython 3.12 abort as that thread reacquires the GIL.
+            current = threading.current_thread()
+            while True:
+                with self._background_threads_lock:
+                    threads = set(self._background_threads)
+                for thread in (self._init_thread, self._prefetch_thread, self._sync_thread):
+                    if thread is not None and thread.is_alive():
+                        threads.add(thread)
+                threads.discard(current)
+                if not threads:
+                    break
+                for thread in threads:
+                    thread.join()
+
+            if self._manager:
+                try:
+                    self._manager.shutdown()
+                except Exception as exc:
+                    logger.debug("Honcho manager shutdown failed: %s", exc)
 
 
 # ---------------------------------------------------------------------------

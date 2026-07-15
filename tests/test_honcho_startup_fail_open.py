@@ -6,6 +6,7 @@ import json
 import threading
 import time
 from types import SimpleNamespace
+from typing import Any, cast
 
 from plugins.memory.honcho import HonchoMemoryProvider
 
@@ -254,6 +255,55 @@ def test_honcho_system_prompt_advertises_active_while_background_init_runs(monke
         init_thread = getattr(provider, "_init_thread", None)
         if init_thread:
             init_thread.join(timeout=1)
+
+
+def test_honcho_shutdown_delegates_to_session_manager_shutdown():
+    provider = HonchoMemoryProvider()
+
+    class Manager:
+        def __init__(self):
+            self.shutdown_called = False
+
+        def flush_all(self):
+            pass
+
+        def shutdown(self):
+            self.shutdown_called = True
+
+    manager = Manager()
+    provider._manager = cast(Any, manager)
+
+    provider.shutdown()
+
+    assert manager.shutdown_called is True
+
+
+def test_honcho_shutdown_joins_memory_write_thread():
+    provider = HonchoMemoryProvider()
+    provider._config = cast(Any, _configured_hybrid_config())
+    provider._session_key = "test-session"
+    provider._session_initialized = True
+    started = threading.Event()
+
+    class SlowManager:
+        def create_conclusion(self, *_args, **_kwargs):
+            started.set()
+            time.sleep(0.2)
+
+        def flush_all(self):
+            pass
+
+        def shutdown(self):
+            pass
+
+    provider._manager = cast(Any, SlowManager())
+    provider.on_memory_write("add", "user", "remember this")
+    assert started.wait(timeout=1)
+    thread = next(t for t in threading.enumerate() if t.name == "honcho-memwrite")
+
+    provider.shutdown()
+
+    assert not thread.is_alive()
 
 
 def test_honcho_tools_eager_init_still_ready_on_return(monkeypatch):
