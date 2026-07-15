@@ -364,7 +364,43 @@ def _run_agent(
     agent.stream_delta_callback = None
     agent.tool_gen_callback = None
 
-    return agent.chat(prompt) or ""
+    return _run_agent_chat(agent, prompt)
+
+
+def _run_agent_chat(agent, prompt: str) -> str:
+    """Run the one-shot turn and always drain process-owned background work."""
+    try:
+        return agent.chat(prompt) or ""
+    finally:
+        _shutdown_oneshot_agent(agent)
+
+
+def _shutdown_oneshot_agent(agent) -> None:
+    """Mirror normal CLI cleanup for the ``-z`` path that bypasses ``cli.py``."""
+    try:
+        from hermes_cli.mcp_startup import shutdown_background_mcp_discovery
+        from tools.mcp_tool import shutdown_mcp_servers
+
+        shutdown_background_mcp_discovery()
+        shutdown_mcp_servers()
+    except BaseException:
+        pass
+
+    try:
+        from agent.auxiliary_client import shutdown_cached_clients
+
+        shutdown_cached_clients()
+    except BaseException:
+        pass
+
+    try:
+        messages = getattr(agent, "_session_messages", None)
+        if isinstance(messages, list):
+            agent.shutdown_memory_provider(messages)
+        else:
+            agent.shutdown_memory_provider()
+    except BaseException:
+        pass
 
 
 def _oneshot_clarify_callback(question: str, choices=None) -> str:
