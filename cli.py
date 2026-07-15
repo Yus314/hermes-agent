@@ -993,10 +993,9 @@ def _run_cleanup(*, notify_session_finalize: bool = True):
         from hermes_cli.mcp_startup import shutdown_background_mcp_discovery
         from tools.mcp_tool import shutdown_mcp_servers
 
-        # Discovery can still be creating the process-global MCP event loop.
-        # Join it first so it cannot restart the loop after teardown.
-        shutdown_background_mcp_discovery()
-        shutdown_mcp_servers()
+        # Discovery can still be using the process-global MCP event loop.
+        # Stop that backend first, then join so discovery cannot recreate it.
+        shutdown_background_mcp_discovery(cancel_discovery=shutdown_mcp_servers)
     except BaseException:
         pass
     # Close cached auxiliary LLM clients (sync + async) so that

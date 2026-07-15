@@ -2582,7 +2582,12 @@ def _wrap_with_home_override(coro: "Coroutine") -> "Coroutine":
     return _scoped()
 
 
-def _run_on_mcp_loop(coro_or_factory, timeout: float = 30):
+def _run_on_mcp_loop(
+    coro_or_factory,
+    timeout: float = 30,
+    *,
+    cancel_event: threading.Event | None = None,
+):
     """Schedule a coroutine on the MCP event loop and block until done.
 
     Accepts either a coroutine object or a zero-arg callable that returns one.
@@ -2617,6 +2622,10 @@ def _run_on_mcp_loop(coro_or_factory, timeout: float = 30):
     # scopes don't interfere). No-op when no override is active.
     coro = _wrap_with_home_override(coro)
 
+    if cancel_event is not None and cancel_event.is_set():
+        coro.close()
+        raise InterruptedError("MCP discovery shutdown requested")
+
     future = safe_schedule_threadsafe(
         coro, loop,
         logger=logger,
@@ -2628,6 +2637,9 @@ def _run_on_mcp_loop(coro_or_factory, timeout: float = 30):
     deadline = None if timeout is None else start_time + timeout
 
     while True:
+        if cancel_event is not None and cancel_event.is_set():
+            future.cancel()
+            raise InterruptedError("MCP discovery shutdown requested")
         if is_interrupted():
             future.cancel()
             raise InterruptedError("User sent a new message")
@@ -3665,7 +3677,11 @@ async def _discover_and_register_server(name: str, config: dict) -> List[str]:
 # Public API
 # ---------------------------------------------------------------------------
 
-def register_mcp_servers(servers: Dict[str, dict]) -> List[str]:
+def register_mcp_servers(
+    servers: Dict[str, dict],
+    *,
+    cancel_event: threading.Event | None = None,
+) -> List[str]:
     """Connect to explicit MCP servers and register their tools.
 
     Idempotent for already-connected server names. Servers with
@@ -3707,8 +3723,22 @@ def register_mcp_servers(servers: Dict[str, dict]) -> List[str]:
     if not new_servers:
         return _existing_tool_names()
 
+    if cancel_event is not None and cancel_event.is_set():
+        with _lock:
+            _server_connecting.difference_update(new_servers)
+        return _existing_tool_names()
+
     # Start the background event loop for MCP connections
     _ensure_mcp_loop()
+
+    # Shutdown may have won the race immediately before loop creation. In that
+    # case the caller's first teardown saw no backend, so close the newly-created
+    # loop here rather than entering discovery and making shutdown wait 120s.
+    if cancel_event is not None and cancel_event.is_set():
+        shutdown_mcp_servers()
+        with _lock:
+            _server_connecting.difference_update(new_servers)
+        return _existing_tool_names()
 
     async def _discover_one(name: str, cfg: dict) -> List[str]:
         """Connect to a single server and return its registered tool names."""
@@ -3750,7 +3780,11 @@ def register_mcp_servers(servers: Dict[str, dict]) -> List[str]:
     if _was_interrupted:
         _set_interrupt(False)
     try:
-        _run_on_mcp_loop(_discover_all, timeout=120)
+        _run_on_mcp_loop(
+            _discover_all,
+            timeout=120,
+            cancel_event=cancel_event,
+        )
     finally:
         if _was_interrupted:
             _set_interrupt(True)
@@ -3772,7 +3806,9 @@ def register_mcp_servers(servers: Dict[str, dict]) -> List[str]:
     return _existing_tool_names()
 
 
-def discover_mcp_tools() -> List[str]:
+def discover_mcp_tools(
+    *, cancel_event: threading.Event | None = None
+) -> List[str]:
     """Entry point: load config, connect to MCP servers, register tools.
 
     Called from ``model_tools`` after ``discover_builtin_tools()``. Safe to call even when
@@ -3800,7 +3836,7 @@ def discover_mcp_tools() -> List[str]:
             if name not in _servers and _parse_boolish(cfg.get("enabled", True), default=True)
         ]
 
-    tool_names = register_mcp_servers(servers)
+    tool_names = register_mcp_servers(servers, cancel_event=cancel_event)
     if not new_server_names:
         return tool_names
 

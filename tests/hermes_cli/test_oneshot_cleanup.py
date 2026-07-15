@@ -34,9 +34,13 @@ def test_shutdown_oneshot_agent_drains_shared_background_resources(monkeypatch):
         shutdown_memory_provider=lambda messages: calls.append(("memory", messages)),
     )
 
+    def shutdown_discovery(*, cancel_discovery):
+        calls.append("mcp-discovery")
+        cancel_discovery()
+
     monkeypatch.setattr(
         "hermes_cli.mcp_startup.shutdown_background_mcp_discovery",
-        lambda: calls.append("mcp-discovery"),
+        shutdown_discovery,
     )
     monkeypatch.setattr(
         "tools.mcp_tool.shutdown_mcp_servers",

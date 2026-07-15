@@ -381,8 +381,7 @@ def _shutdown_oneshot_agent(agent) -> None:
         from hermes_cli.mcp_startup import shutdown_background_mcp_discovery
         from tools.mcp_tool import shutdown_mcp_servers
 
-        shutdown_background_mcp_discovery()
-        shutdown_mcp_servers()
+        shutdown_background_mcp_discovery(cancel_discovery=shutdown_mcp_servers)
     except BaseException:
         pass
 
